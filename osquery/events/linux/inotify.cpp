@@ -8,6 +8,7 @@
  */
 
 #include <sstream>
+#include <unordered_set>
 
 #include <fnmatch.h>
 #include <linux/limits.h>
@@ -42,15 +43,14 @@ std::map<int, std::string> kMaskActions = {
     {IN_CLOSE_WRITE, "UPDATED"},
     {IN_CREATE, "CREATED"},
     {IN_DELETE, "DELETED"},
-    {IN_MODIFY, "UPDATED"},
+    {IN_MODIFY, "MODIFIED"},
     {IN_MOVED_FROM, "MOVED_FROM"},
     {IN_MOVED_TO, "MOVED_TO"},
     {IN_OPEN, "OPENED"},
 };
 
-const uint32_t kFileDefaultMasks = IN_MOVED_TO | IN_MOVED_FROM | IN_MODIFY |
-                                   IN_DELETE | IN_CREATE | IN_CLOSE_WRITE |
-                                   IN_ATTRIB;
+const uint32_t kFileDefaultMasks = IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE |
+                                   IN_CREATE | IN_CLOSE_WRITE | IN_ATTRIB;
 const uint32_t kFileAccessMasks = IN_OPEN | IN_ACCESS;
 
 REGISTER(INotifyEventPublisher, "event_publisher", "inotify");
@@ -266,6 +266,7 @@ Status INotifyEventPublisher::run() {
     return Status(1, "INotify read failed");
   }
 
+  std::unordered_set<std::string> seen;
   for (char* p = scratch_; p < scratch_ + record_num;) {
     // Cast the inotify struct, make shared pointer, and append to contexts.
     auto event = reinterpret_cast<struct inotify_event*>(p);
@@ -282,9 +283,15 @@ Status INotifyEventPublisher::run() {
       // A file was moved to replace the watched path.
       removeMonitor(event->wd, false);
     } else {
-      auto ec = createEventContextFrom(event);
-      if (!ec->action.empty()) {
-        fire(ec);
+      std::string key = std::to_string(event->wd) + "/" +
+                        std::string(event->name, event->len) + "/" +
+                        std::to_string(event->mask);
+      if (seen.find(key) == seen.end()) {
+        seen.insert(key);
+        auto ec = createEventContextFrom(event);
+        if (!ec->action.empty()) {
+          fire(ec);
+        }
       }
     }
     // Continue to iterate
