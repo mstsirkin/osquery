@@ -152,7 +152,14 @@ void genSiteDirectories(const std::string& site,
                         const std::int64_t& user_id) {
   std::vector<std::string> directories;
 
-  if (!listDirectoriesInDirectory(site, directories, true).ok()) {
+  // On Windows the site path is the Python InstallPath (e.g.
+  // C:\Python311\) and packages live in Lib\site-packages beneath it,
+  // so recursive listing is needed to find them. On POSIX the path is
+  // already a site-packages/dist-packages directory where PEP 376
+  // places .dist-info/.egg-info directly inside, so non-recursive is
+  // sufficient and avoids walking ~200k files.
+  bool recursive = isPlatform(PlatformType::TYPE_WINDOWS);
+  if (!listDirectoriesInDirectory(site, directories, recursive).ok()) {
     return;
   }
 
