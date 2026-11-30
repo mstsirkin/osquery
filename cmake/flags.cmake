@@ -76,7 +76,6 @@ function(setupBuildFlags)
     )
 
     if(NOT "${CMAKE_BUILD_TYPE}" STREQUAL "Debug")
-      list(APPEND posix_common_compile_options INTERFACE -Oz)
 
       # Fortified libc calls require optimization, so they are not enabled in
       # Debug builds. Undefine first to override any default level (the macOS
@@ -84,7 +83,7 @@ function(setupBuildFlags)
       # not support level 3 (macOS, older glibc) treat it as level 2.
       list(APPEND posix_common_compile_options
         -U_FORTIFY_SOURCE
-        -D_FORTIFY_SOURCE=3
+        -D_FORTIFY_SOURCE=2
       )
     endif()
 
