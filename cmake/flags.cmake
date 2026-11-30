@@ -64,7 +64,7 @@ function(setupBuildFlags)
       -Wno-unused-parameter
       -Wno-gnu-case-range
       -fpermissive
-      -fstack-protector-all
+      -fstack-protector-strong
       -fdata-sections
       -ffunction-sections
       -fvisibility=hidden
