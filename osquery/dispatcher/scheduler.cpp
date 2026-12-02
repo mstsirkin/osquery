@@ -269,7 +269,7 @@ void SchedulerRunner::maybeFlushLogs(uint64_t time_step) {
      if there's recursive logging caused by the logger plugins.
      We do the flush itself also in a new thread so we don't slow down
      the scheduler thread too much */
-  if ((time_step % 3) == 0) {
+  if ((time_step % 30) == 0) {
     relayStatusLogs(LoggerRelayMode::Async);
   }
 }
@@ -307,8 +307,11 @@ void SchedulerRunner::start() {
                            true);
 
 #ifdef OSQUERY_LINUX
-        // Attempt to release some unused memory kept by malloc internal caching
-        releaseRetainedMemory();
+        // Rate-limit to every 5 minutes to avoid madvise churn hitting Falcon
+        // kprobe.
+        if ((i % 300) == 0) {
+          releaseRetainedMemory();
+        }
 #endif
       }
     }));
