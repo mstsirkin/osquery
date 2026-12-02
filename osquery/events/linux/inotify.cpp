@@ -8,6 +8,7 @@
  */
 
 #include <sstream>
+#include <unordered_set>
 
 #include <fnmatch.h>
 #include <linux/limits.h>
@@ -42,15 +43,14 @@ std::map<int, std::string> kMaskActions = {
     {IN_CLOSE_WRITE, "UPDATED"},
     {IN_CREATE, "CREATED"},
     {IN_DELETE, "DELETED"},
-    {IN_MODIFY, "UPDATED"},
+    {IN_MODIFY, "MODIFIED"},
     {IN_MOVED_FROM, "MOVED_FROM"},
     {IN_MOVED_TO, "MOVED_TO"},
     {IN_OPEN, "OPENED"},
 };
 
-const uint32_t kFileDefaultMasks = IN_MOVED_TO | IN_MOVED_FROM | IN_MODIFY |
-                                   IN_DELETE | IN_CREATE | IN_CLOSE_WRITE |
-                                   IN_ATTRIB;
+const uint32_t kFileDefaultMasks = IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE |
+                                   IN_CREATE | IN_CLOSE_WRITE | IN_ATTRIB;
 const uint32_t kFileAccessMasks = IN_OPEN | IN_ACCESS;
 
 REGISTER(INotifyEventPublisher, "event_publisher", "inotify");
@@ -266,6 +266,7 @@ Status INotifyEventPublisher::run() {
     return Status(1, "INotify read failed");
   }
 
+  std::unordered_set<std::string> seen;
   for (char* p = scratch_; p < scratch_ + record_num;) {
     // Cast the inotify struct, make shared pointer, and append to contexts.
     auto event = reinterpret_cast<struct inotify_event*>(p);
@@ -282,9 +283,15 @@ Status INotifyEventPublisher::run() {
       // A file was moved to replace the watched path.
       removeMonitor(event->wd, false);
     } else {
-      auto ec = createEventContextFrom(event);
-      if (!ec->action.empty()) {
-        fire(ec);
+      std::string key = std::to_string(event->wd) + "/" +
+                        std::string(event->name, event->len) + "/" +
+                        std::to_string(event->mask);
+      if (seen.find(key) == seen.end()) {
+        seen.insert(key);
+        auto ec = createEventContextFrom(event);
+        if (!ec->action.empty()) {
+          fire(ec);
+        }
       }
     }
     // Continue to iterate
@@ -358,6 +365,28 @@ bool INotifyEventPublisher::shouldFire(const INotifySubscriptionContextRef& sc,
   return true;
 }
 
+/**
+ * @brief Returns the canonical paths of directories, each ending in '/'.
+ *
+ * A directory that cannot be canonicalized, such as one removed after it was
+ * listed, is skipped: on error fs::canonical() returns an empty path, which
+ * would otherwise become "/" and watch the root directory.
+ */
+std::vector<std::string> canonicalDirectoryPaths(
+    const std::vector<std::string>& directories) {
+  std::vector<std::string> paths;
+  for (const auto& directory : directories) {
+    boost::system::error_code ec;
+    auto canonical = fs::canonical(directory, ec);
+    if (ec) {
+      VLOG(1) << "Cannot monitor " << directory << ": " << ec.message();
+      continue;
+    }
+    paths.push_back(canonical.string() + '/');
+  }
+  return paths;
+}
+
 bool INotifyEventPublisher::addMonitor(const std::string& path,
                                        INotifySubscriptionContextRef& isc,
                                        uint32_t mask,
@@ -396,10 +425,8 @@ bool INotifyEventPublisher::addMonitor(const std::string& path,
     // Get a list of children of this directory (requested recursive watches).
     listDirectoriesInDirectory(path, children, true);
 
-    boost::system::error_code ec;
-    for (const auto& child : children) {
-      auto canonicalized = fs::canonical(child, ec).string() + '/';
-      addMonitor(canonicalized, isc, mask, false);
+    for (const auto& child : canonicalDirectoryPaths(children)) {
+      addMonitor(child, isc, mask, false);
     }
   }
 
