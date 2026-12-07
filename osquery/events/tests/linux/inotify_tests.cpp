@@ -29,6 +29,9 @@ namespace fs = boost::filesystem;
 namespace osquery {
 DECLARE_bool(enable_file_events);
 
+std::vector<std::string> canonicalDirectoryPaths(
+    const std::vector<std::string>& directories);
+
 const int kMaxEventLatency = 3000;
 
 class INotifyTests : public testing::Test {
@@ -423,14 +426,27 @@ TEST_F(INotifyTests, test_inotify_event_action) {
   event_pub_->configure();
 
   TriggerEvent(real_test_path);
-  sub->WaitForEvents(kMaxEventLatency, 2);
+  sub->WaitForEvents(kMaxEventLatency, 3);
 
   // Make sure the inotify action was expected.
+  // IN_MODIFY now maps to MODIFIED to avoid hashing; UPDATED comes from
+  // IN_CLOSE_WRITE, which may be the third event after OPENED/MODIFIED.
   EXPECT_GT(sub->actions().size(), 0U);
-  if (sub->actions().size() >= 2) {
-    if (!(sub->actions()[0] == "UPDATED" || sub->actions()[1] == "UPDATED")) {
-      ADD_FAILURE() << "Expected UPDATED action, got: " << sub->actions()[0]
-                    << " and " << sub->actions()[1];
+  {
+    auto actions = sub->actions();
+    bool has_updated = false;
+    std::string got;
+    for (size_t i = 0; i < actions.size(); ++i) {
+      if (actions[i] == "UPDATED") {
+        has_updated = true;
+      }
+      if (i) {
+        got += ", ";
+      }
+      got += actions[i];
+    }
+    if (!has_updated) {
+      ADD_FAILURE() << "Expected UPDATED action, got: " << got;
     }
   }
 
@@ -556,4 +572,16 @@ TEST_F(INotifyTests, test_inotify_embedded_wildcards) {
 
   EventFactory::deregisterEventPublisher("inotify");
 }
+
+// A directory that cannot be canonicalized, such as one removed after it was
+// listed for a recursive watch, is skipped instead of becoming "/".
+TEST_F(INotifyTests, test_canonical_directory_paths_skip_failures) {
+  auto existing = fs::canonical(fs::temp_directory_path()).string();
+  auto paths = canonicalDirectoryPaths(
+      {existing, "/nonexistent/osquery-inotify-test-directory"});
+
+  ASSERT_EQ(paths.size(), 1U);
+  EXPECT_EQ(paths[0], existing + '/');
+}
+
 } // namespace osquery
