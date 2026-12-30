@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <ctime>
 #include <deque>
+#include <map>
 
 #include <boost/filesystem/operations.hpp>
 
@@ -18,6 +19,8 @@
 #include <osquery/core/query.h>
 #include <osquery/core/sql/scheduled_query.h>
 #include <osquery/core/system.h>
+#include <osquery/database/database.h>
+#include <osquery/registry/registry_factory.h>
 #include <osquery/sql/tests/sql_test_utils.h>
 #include <osquery/tests/test_util.h>
 
@@ -190,6 +193,184 @@ TEST_F(QueryTests, test_is_query_name_in_database) {
   EXPECT_TRUE(cf.isQueryNameInDatabase());
 }
 
+TEST_F(QueryTests, test_query_name_with_expired_results) {
+  // Config::purge() removes the results and epoch of an expired query but
+  // keeps its "query." entry and counter. It must count as a first run again.
+  auto query = getOsqueryScheduledQuery();
+  auto cf = Query("expired_query", query);
+  auto status = setDatabaseValue(kQueries, "query.expired_query", query.query);
+  EXPECT_TRUE(status.ok());
+  status = setDatabaseValue(kQueries, "expired_querycounter", "7");
+  EXPECT_TRUE(status.ok());
+  EXPECT_FALSE(cf.isQueryNameInDatabase());
+
+  DiffResults dr;
+  uint64_t counter = 128;
+  status = cf.addNewResults(getTestDBExpectedResults(), 0, counter, dr);
+  EXPECT_TRUE(status.ok());
+  EXPECT_EQ(counter, 0UL);
+  EXPECT_TRUE(cf.isQueryNameInDatabase());
+}
+
+TEST_F(QueryTests, test_epoch_without_results_is_a_first_run) {
+  // Config::purge() deletes the results before the epoch, so a purge that
+  // stops in between leaves an epoch, with the hash of the results, and no
+  // results. That is a first run, even when the rows are unchanged.
+  auto query = getOsqueryScheduledQuery();
+  auto cf = Query("orphan_epoch_query", query);
+  DiffResults dr;
+  uint64_t counter = 128;
+  auto results = getTestDBExpectedResults();
+  ASSERT_TRUE(cf.addNewResults(results, 0, counter, dr).ok());
+  // Unchanged rows: the stored hash matches and nothing is reported.
+  ASSERT_TRUE(cf.addNewResults(results, 0, counter, dr).ok());
+  EXPECT_TRUE(dr.hasNoResults());
+  ASSERT_TRUE(deleteDatabaseValue(kQueries, "orphan_epoch_query").ok());
+  EXPECT_FALSE(cf.isQueryNameInDatabase());
+
+  DiffResults orphan_dr;
+  EXPECT_TRUE(cf.addNewResults(results, 0, counter, orphan_dr).ok());
+  EXPECT_EQ(counter, 0UL);
+  EXPECT_EQ(orphan_dr.added.size(), results.size());
+  EXPECT_TRUE(cf.isQueryNameInDatabase());
+
+  // The same with an epoch written before the hash was stored with it.
+  ASSERT_TRUE(deleteDatabaseValue(kQueries, "orphan_epoch_query").ok());
+  ASSERT_TRUE(setDatabaseValue(kQueries, "orphan_epoch_queryepoch", "0").ok());
+  DiffResults legacy_dr;
+  EXPECT_TRUE(cf.addNewResults(results, 0, counter, legacy_dr).ok());
+  EXPECT_EQ(counter, 0UL);
+  EXPECT_EQ(legacy_dr.added.size(), results.size());
+}
+
+/// A database where one key is listed but cannot be read, as after an I/O or
+/// checksum error on its stored value.
+class UnreadableKeyDatabasePlugin : public DatabasePlugin {
+ public:
+  Status get(const std::string&,
+             const std::string& key,
+             std::string& value) const override {
+    if (key == unreadable_key) {
+      return Status(2, "Corruption");
+    }
+    auto it = data.find(key);
+    if (it == data.end()) {
+      return Status(1, "NotFound");
+    }
+    value = it->second;
+    return Status::success();
+  }
+
+  Status get(const std::string&, const std::string&, int&) const override {
+    return Status(1);
+  }
+
+  Status put(const std::string&,
+             const std::string& key,
+             const std::string& value) override {
+    data[key] = value;
+    return Status::success();
+  }
+
+  Status put(const std::string& domain,
+             const std::string& key,
+             int value) override {
+    return put(domain, key, std::to_string(value));
+  }
+
+  Status putBatch(const std::string&,
+                  const DatabaseStringValueList& values) override {
+    for (const auto& value : values) {
+      data[value.first] = value.second;
+    }
+    return Status::success();
+  }
+
+  Status remove(const std::string&, const std::string& key) override {
+    data.erase(key);
+    return Status::success();
+  }
+
+  Status removeRange(const std::string&,
+                     const std::string&,
+                     const std::string&) override {
+    return Status(1);
+  }
+
+  Status scan(const std::string&,
+              std::vector<std::string>& results,
+              const std::string& prefix,
+              uint64_t) const override {
+    if (fail_scan) {
+      return Status(1, "Scan failed");
+    }
+    for (const auto& item : data) {
+      if (item.first.compare(0, prefix.size(), prefix) == 0) {
+        results.push_back(item.first);
+      }
+    }
+    return Status::success();
+  }
+
+  std::string unreadable_key;
+  bool fail_scan{false};
+  std::map<std::string, std::string> data;
+};
+
+TEST_F(QueryTests, test_unreadable_results_are_not_a_first_run) {
+  auto& rf = RegistryFactory::get();
+  auto plugin = std::make_shared<UnreadableKeyDatabasePlugin>();
+  ASSERT_TRUE(rf.registry("database")->add("unreadable_key", plugin).ok());
+  auto previous_plugin = rf.getActive("database");
+  ASSERT_TRUE(rf.setActive("database", "unreadable_key").ok());
+
+  // Only non-fatal checks from here on, so that the plugin is always restored.
+  auto query = getOsqueryScheduledQuery();
+  auto cf = Query("unreadable_query", query);
+  uint64_t counter = 128;
+  DiffResults dr;
+  auto results = getTestDBExpectedResults();
+  EXPECT_TRUE(cf.addNewResults(results, 0, counter, dr).ok());
+  EXPECT_EQ(counter, 0UL);
+  auto stored = plugin->data;
+
+  // The results key still exists but reading it fails. That is an error, not
+  // a first run: the stored results and counter must be left alone.
+  plugin->unreadable_key = "unreadable_query";
+  EXPECT_TRUE(cf.isQueryNameInDatabase());
+  results.resize(1);
+  DiffResults unreadable_dr;
+  auto status = cf.addNewResults(results, 0, counter, unreadable_dr);
+  EXPECT_FALSE(status.ok());
+  EXPECT_EQ(status.getCode(), 2);
+  EXPECT_TRUE(unreadable_dr.hasNoResults());
+  EXPECT_EQ(plugin->data, stored);
+
+  // An unreadable epoch is not a first run either: the results are still
+  // listed, so this run diffs against them and the counter keeps counting.
+  plugin->unreadable_key = "unreadable_queryepoch";
+  EXPECT_TRUE(cf.isQueryNameInDatabase());
+  DiffResults epoch_dr;
+  EXPECT_TRUE(cf.addNewResults(results, 0, counter, epoch_dr).ok());
+  EXPECT_EQ(counter, 1UL);
+  EXPECT_TRUE(epoch_dr.added.empty());
+  EXPECT_EQ(epoch_dr.removed.size(), getTestDBExpectedResults().size() - 1);
+
+  // Nor is a failed scan of the keys: the results are diffed as usual.
+  plugin->unreadable_key.clear();
+  plugin->fail_scan = true;
+  EXPECT_TRUE(cf.isQueryNameInDatabase());
+  DiffResults scan_dr;
+  auto all_results = getTestDBExpectedResults();
+  EXPECT_TRUE(cf.addNewResults(all_results, 0, counter, scan_dr).ok());
+  EXPECT_EQ(counter, 2UL);
+  EXPECT_EQ(scan_dr.added.size(), all_results.size() - 1);
+  plugin->fail_scan = false;
+
+  rf.setActive("database", previous_plugin);
+  rf.registry("database")->remove("unreadable_key");
+}
+
 TEST_F(QueryTests, test_query_name_updated) {
   // Try to retrieve results from a query that has not executed.
   QueryDataSet previous_qd;
@@ -221,6 +402,151 @@ TEST_F(QueryTests, test_query_name_updated) {
   EXPECT_FALSE(cf2.isNewQuerySql());
   EXPECT_EQ(counter, 2UL);
   EXPECT_EQ(dr.added.size(), results.size() - 1);
+}
+
+TEST_F(QueryTests, test_add_new_results_typed_value_change) {
+  // A long long and a double with the same payload bytes are different rows,
+  // and must produce a differential.
+  QueryDataTyped results;
+  RowTyped row;
+  row["value"] = 4607182418800017408LL;
+  results.push_back(row);
+
+  auto query = getOsqueryScheduledQuery();
+  auto cf = Query("typed_value_query", query);
+  uint64_t counter = 0;
+  DiffResults dr;
+  auto status = cf.addNewResults(results, 0, counter, dr);
+  ASSERT_TRUE(status.ok());
+
+  QueryDataTyped changed;
+  RowTyped changed_row;
+  changed_row["value"] = 1.0;
+  changed.push_back(changed_row);
+
+  status = cf.addNewResults(changed, 0, counter, dr);
+  ASSERT_TRUE(status.ok());
+  EXPECT_EQ(dr.added.size(), 1UL);
+  EXPECT_EQ(dr.removed.size(), 1UL);
+}
+
+TEST_F(QueryTests, test_add_new_results_column_boundaries) {
+  // The column name and value encodings must not be regroupable: these two
+  // rows differ, although their bytes run together the same way.
+  QueryDataTyped results;
+  RowTyped row;
+  row["a"] = std::string("s");
+  row["b"] = std::string(
+      "\x1f"
+      "b"
+      "\x1f"
+      "\x02"
+      "t");
+  results.push_back(row);
+
+  auto query = getOsqueryScheduledQuery();
+  auto cf = Query("column_boundaries_query", query);
+  uint64_t counter = 0;
+  DiffResults dr;
+  auto status = cf.addNewResults(results, 0, counter, dr);
+  ASSERT_TRUE(status.ok());
+
+  QueryDataTyped changed;
+  RowTyped changed_row;
+  changed_row["a"] = std::string(
+      "s"
+      "\x1f"
+      "b"
+      "\x1f"
+      "\x02");
+  changed_row["b"] = std::string("t");
+  changed.push_back(changed_row);
+
+  status = cf.addNewResults(changed, 0, counter, dr);
+  ASSERT_TRUE(status.ok());
+  EXPECT_EQ(dr.added.size(), 1UL);
+  EXPECT_EQ(dr.removed.size(), 1UL);
+}
+
+TEST_F(QueryTests, test_add_new_results_unchanged) {
+  auto query = getOsqueryScheduledQuery();
+  auto cf = Query("unchanged_query", query);
+
+  // Store an initial set of results.
+  uint64_t counter = 128;
+  DiffResults dr;
+  auto results = getTestDBExpectedResults();
+  auto status = cf.addNewResults(results, 0, counter, dr);
+  ASSERT_TRUE(status.ok());
+  EXPECT_EQ(counter, 0UL);
+
+  // Running the same results again produces no differential and does not
+  // increment the counter.
+  counter = 128;
+  status = cf.addNewResults(results, 0, counter, dr);
+  ASSERT_TRUE(status.ok());
+  EXPECT_TRUE(dr.hasNoResults());
+  EXPECT_EQ(counter, 128UL);
+
+  // The row order does not affect the differential.
+  std::reverse(results.begin(), results.end());
+  status = cf.addNewResults(results, 0, counter, dr);
+  ASSERT_TRUE(status.ok());
+  EXPECT_TRUE(dr.hasNoResults());
+  EXPECT_EQ(counter, 128UL);
+
+  // A changed result set still produces a differential.
+  results.resize(1);
+  counter = 128;
+  status = cf.addNewResults(results, 0, counter, dr);
+  ASSERT_TRUE(status.ok());
+  EXPECT_EQ(dr.added.size(), 0UL);
+  EXPECT_EQ(dr.removed.size(), getTestDBExpectedResults().size() - 1);
+  EXPECT_EQ(counter, 1UL);
+}
+
+TEST_F(QueryTests, test_add_new_results_unchanged_no_write) {
+  // A hash match must not write anything.
+  auto query = getOsqueryScheduledQuery();
+  auto cf = Query("idle_write_query", query);
+
+  uint64_t counter = 0;
+  DiffResults dr;
+  auto results = getTestDBExpectedResults();
+  auto status = cf.addNewResults(results, 0, counter, dr);
+  ASSERT_TRUE(status.ok());
+
+  std::string stored_epoch;
+  status = getDatabaseValue(kQueries, "idle_write_queryepoch", stored_epoch);
+  ASSERT_TRUE(status.ok());
+  ASSERT_NE(stored_epoch.find(' '), std::string::npos);
+
+  // Rewrite the stored value with a spelling the saver would normalize away
+  // ("00" instead of "0"), keeping the hash: if the next run writes, the
+  // value changes; if it does not, it stays as put here.
+  stored_epoch = "00" + stored_epoch.substr(stored_epoch.find(' '));
+  status = setDatabaseValue(kQueries, "idle_write_queryepoch", stored_epoch);
+  ASSERT_TRUE(status.ok());
+
+  // The same results match the stored hash.
+  status = cf.addNewResults(results, 0, counter, dr);
+  ASSERT_TRUE(status.ok());
+  EXPECT_TRUE(dr.hasNoResults());
+
+  std::string current_epoch;
+  status = getDatabaseValue(kQueries, "idle_write_queryepoch", current_epoch);
+  ASSERT_TRUE(status.ok());
+  EXPECT_EQ(current_epoch, stored_epoch);
+}
+
+TEST_F(QueryTests, test_get_previous_epoch_with_hash) {
+  // saveQueryResults() stores "<epoch> <hash>"; the epoch is still readable.
+  auto status = setDatabaseValue(kQueries, "epoch_hash_queryepoch", "7 12345");
+  ASSERT_TRUE(status.ok());
+
+  auto query = getOsqueryScheduledQuery();
+  auto cf = Query("epoch_hash_query", query);
+  EXPECT_EQ(cf.getPreviousEpoch(), 7UL);
 }
 
 TEST_F(QueryTests, test_get_stored_query_names) {
@@ -262,4 +588,4 @@ TEST_F(QueryTests, test_report_removed_rows) {
   sq.options["removed"] = false;
   EXPECT_FALSE(sq.reportRemovedRows());
 }
-}
+} // namespace osquery

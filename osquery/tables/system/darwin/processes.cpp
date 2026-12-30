@@ -359,6 +359,16 @@ bool parseProcCmdline(std::string& args, size_t len) {
     return false;
   }
 
+  // A process can be started with no arguments at all, not even its own
+  // name. Its command line is empty: everything after the executable path is
+  // the environment. The loop below would not run, and the trim after it
+  // would use the offset of the executable path's terminator in a string
+  // that has since been shortened.
+  if (nargs <= 0) {
+    args.clear();
+    return nargs == 0;
+  }
+
   start = args.find_first_not_of('\0', nul);
   if (start == std::string::npos) {
     return false;
@@ -578,17 +588,18 @@ void genMemoryRegion(int pid,
   r["pid"] = INTEGER(pid);
 
   char addr_str[17] = {0};
-  sprintf(addr_str, "%016lx", address);
+  snprintf(addr_str, sizeof(addr_str), "%016lx", address);
   r["start"] = "0x" + std::string(addr_str);
-  sprintf(addr_str, "%016lx", address + size);
+  snprintf(addr_str, sizeof(addr_str), "%016lx", address + size);
   r["end"] = "0x" + std::string(addr_str);
 
   char perms[5] = {0};
-  sprintf(perms,
-          "%c%c%c",
-          (info.protection & VM_PROT_READ) ? 'r' : '-',
-          (info.protection & VM_PROT_WRITE) ? 'w' : '-',
-          (info.protection & VM_PROT_EXECUTE) ? 'x' : '-');
+  snprintf(perms,
+           sizeof(perms),
+           "%c%c%c",
+           (info.protection & VM_PROT_READ) ? 'r' : '-',
+           (info.protection & VM_PROT_WRITE) ? 'w' : '-',
+           (info.protection & VM_PROT_EXECUTE) ? 'x' : '-');
   // Mimic Linux permissions reporting.
   r["permissions"] = std::string(perms) + 'p';
 
