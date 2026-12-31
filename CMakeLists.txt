@@ -25,6 +25,7 @@ project(osquery)
 
 if(OSQUERY_BUILD_TESTS)
   enable_testing()
+  include(cmake/testing.cmake)
 endif()
 
 include(cmake/globals.cmake)
@@ -108,8 +109,6 @@ function(importLibraries)
     "Linux:libaudit"
     "Linux:libcryptsetup"
     "Linux:libdevmapper"
-    "Linux:libgcrypt"
-    "Linux:libgpg-error"
     "Linux:libiptables"
     "Linux,Darwin:libmagic"
     "Linux,Darwin,Windows:librdkafka"
@@ -129,6 +128,7 @@ function(importLibraries)
     "Linux:dbus"
     "Linux:libcap"
     "Linux,Darwin,Windows:yaml-cpp"
+    "Linux:grpc"
   )
 
   if(OSQUERY_BUILD_BPF)

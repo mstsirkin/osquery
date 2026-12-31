@@ -12,6 +12,7 @@
 #include <functional>
 #include <map>
 #include <queue>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -86,10 +87,10 @@ CLI_FLAG(bool,
          false,
          "Dump the contents of the configuration, then exit");
 
-CLI_FLAG(uint64,
-         config_refresh,
-         0,
-         "Optional interval in seconds to re-read configuration");
+FLAG(uint64,
+     config_refresh,
+     0,
+     "Optional interval in seconds to re-read configuration");
 FLAG_ALIAS(google::uint64, config_tls_refresh, config_refresh);
 
 /// How long to wait when config update fails
@@ -129,6 +130,17 @@ Mutex config_backup_mutex_;
 RecursiveMutex config_schedule_mutex_;
 RecursiveMutex config_files_mutex_;
 RecursiveMutex config_performance_mutex_;
+
+/// Serializes whole config updates, including the parser changes applied in
+/// applyParserChanges() after the schedule lock is released. It is the
+/// outermost config lock: nothing may take it while holding another config
+/// lock. Deferred parser work can then only belong to the update that is
+/// running, so no per-update bookkeeping is needed for it.
+RecursiveMutex config_update_mutex_;
+
+/// Parsers updated by applyParsers whose afterUpdate() has not run yet. Only
+/// accessed during a config update, which config_update_mutex_ serializes.
+std::vector<std::shared_ptr<ConfigParserPlugin>> config_pending_parsers_;
 
 using PackRef = std::unique_ptr<Pack>;
 
@@ -241,7 +253,9 @@ void Schedule::remove(const std::string& pack, const std::string& source) {
       packs_.begin(), packs_.end(), [pack, source](const PackRef& p) {
         if (p->getName() == pack &&
             (p->getSource() == source || source == "")) {
-          Config::get().removeFiles(source + FLAGS_pack_delimiter +
+          // An empty source matches packs from every source, so remove the
+          // files stored under the pack's own source.
+          Config::get().removeFiles(p->getSource() + FLAGS_pack_delimiter +
                                     p->getName());
           return true;
         }
@@ -386,6 +400,12 @@ void Config::addPack(const std::string& name,
                      const rj::Value& obj) {
   assert(obj.IsObject());
 
+  // Serialize with update(): this public entry point runs the same parser
+  // updates and deferred parser changes, and a concurrent call must not
+  // drain another update's callbacks. This is the outermost config lock,
+  // taken before the schedule lock below, matching update()'s order.
+  RecursiveLock lock(config_update_mutex_);
+
   auto addSinglePack = ([this, &source](const std::string pack_name,
                                         const rj::Value& pack_obj) {
     RecursiveLock wlock(config_schedule_mutex_);
@@ -415,13 +435,23 @@ void Config::addPack(const std::string& name,
         continue;
       }
       addSinglePack(pack.name.GetString(), pack.value);
+      // Apply each pack's changes before the next pack's discovery queries,
+      // which may use a table it defines.
+      applyParserChanges();
     }
   } else {
     addSinglePack(name, obj);
+    applyParserChanges();
   }
 }
 
 void Config::removePack(const std::string& pack) {
+  // Serialize with update() and addPack(): those run a pack's deferred parser
+  // changes, such as its file_paths_query, after releasing the schedule lock.
+  // Removing the pack in that window would let the deferred changes publish
+  // results for a pack that is no longer scheduled. This is the outermost
+  // config lock, taken before the schedule lock, matching their order.
+  RecursiveLock lock(config_update_mutex_);
   RecursiveLock wlock(config_schedule_mutex_);
   return schedule_->remove(pack);
 }
@@ -623,17 +653,20 @@ Status Config::load() {
   // Set the initial and optional refresh value.
   setRefresh(FLAGS_config_refresh);
 
+  // Apply the initial configuration before deciding whether to poll: the
+  // config itself may set config_refresh through its options.
+  auto status = refresh();
+
   /*
-   * If the initial configuration includes a non-0 refresh, start an
-   * additional service that sleeps and periodically regenerates the
-   * configuration.
+   * If the configuration includes a non-0 refresh, start an additional
+   * service that sleeps and periodically regenerates the configuration.
    */
   if (!FLAGS_config_check && !started_thread_ && getRefresh() > 0) {
     Dispatcher::addService(refresh_runner_);
     started_thread_ = true;
   }
 
-  return refresh();
+  return status;
 }
 
 void stripConfigComments(std::string& json) {
@@ -756,9 +789,12 @@ Status Config::updateSource(const std::string& source,
   }
 
   // Get the queries so that we can check which ones updated the SQL.
-  auto queries = schedule_->getSqlQueriesForSource(source);
+  std::map<std::string, std::map<std::string, std::string>> queries;
   {
+    // The schedule is read under its lock, since concurrent config updates
+    // modify it.
     RecursiveLock lock(config_schedule_mutex_);
+    queries = schedule_->getSqlQueriesForSource(source);
     // Remove all packs from this source.
     schedule_->removeAll(source);
     // Remove all files from this source.
@@ -822,7 +858,11 @@ Status Config::updateSource(const std::string& source,
   applyParsers(source, doc.doc(), false);
 
   // Get the updated queries so that we can compare them to old queries.
-  auto newQueries = schedule_->getSqlQueriesForSource(source);
+  std::map<std::string, std::map<std::string, std::string>> newQueries;
+  {
+    RecursiveLock lock(config_schedule_mutex_);
+    newQueries = schedule_->getSqlQueriesForSource(source);
+  }
   // Clear the performance stats on updated queries.
   for (const auto& oldPack : queries) {
     if (newQueries.find(oldPack.first) == newQueries.end()) {
@@ -913,6 +953,7 @@ void Config::applyParsers(const std::string& source,
     // each top-level-config key. The parser may choose to update the config's
     // internal state
     parser->update(source, parser_config);
+    config_pending_parsers_.push_back(parser);
   };
 
   auto getParser = [=](const PluginRef& plugin, const std::string& name) {
@@ -925,31 +966,60 @@ void Config::applyParsers(const std::string& source,
     return parser;
   };
 
-  RecursiveLock lock(config_schedule_mutex_);
-  auto plugins = RegistryFactory::get().plugins("config_parser");
+  {
+    RecursiveLock lock(config_schedule_mutex_);
+    auto plugins = RegistryFactory::get().plugins("config_parser");
 
-  // Always apply the options parser first, others may depend on flags/options.
-  auto options_plugin = plugins.find("options");
-  if (options_plugin != plugins.end()) {
-    auto parser = getParser(options_plugin->second, options_plugin->first);
-    if (parser != nullptr && parser.get() != nullptr) {
-      applyParser(parser, source, obj);
+    // Always apply the options parser first, others may depend on
+    // flags/options.
+    auto options_plugin = plugins.find("options");
+    if (options_plugin != plugins.end()) {
+      auto parser = getParser(options_plugin->second, options_plugin->first);
+      if (parser != nullptr && parser.get() != nullptr) {
+        applyParser(parser, source, obj);
+      }
+    }
+
+    // Iterate each parser.
+    for (const auto& plugin : plugins) {
+      if (plugin.first == "options") {
+        continue;
+      }
+      auto parser = getParser(plugin.second, plugin.first);
+      if (parser != nullptr && parser.get() != nullptr) {
+        applyParser(parser, source, obj);
+      }
     }
   }
 
-  // Iterate each parser.
-  for (const auto& plugin : plugins) {
-    if (plugin.first == "options") {
-      continue;
-    }
-    auto parser = getParser(plugin.second, plugin.first);
-    if (parser != nullptr && parser.get() != nullptr) {
-      applyParser(parser, source, obj);
+  // Pack content is parsed while addPack holds the schedule lock, so addPack
+  // applies the parser changes once it has released it.
+  if (!pack) {
+    applyParserChanges();
+  }
+}
+
+void Config::applyParserChanges() {
+  std::vector<std::shared_ptr<ConfigParserPlugin>> parsers;
+  parsers.swap(config_pending_parsers_);
+
+  // Run in the order the parsers were updated, so the auto_constructed_tables
+  // parser attaches its tables before the decorators parser runs load
+  // decorators that may query them.
+  std::set<ConfigParserPlugin*> applied;
+  for (const auto& parser : parsers) {
+    if (applied.insert(parser.get()).second) {
+      parser->afterUpdate();
     }
   }
 }
 
 Status Config::update(const ConfigMap& config) {
+  // Serialize whole updates: parser changes deferred past the schedule lock
+  // must not interleave with another update. Every path that updates parsers
+  // (the refresh runner, a config plugin's update action, tests) enters here.
+  RecursiveLock lock(config_update_mutex_);
+
   // A config plugin may call update from an extension. This will update
   // the config instance within the extension process and the update must be
   // reflected in the core.
@@ -1026,6 +1096,14 @@ Status Config::update(const ConfigMap& config) {
 
   if (FLAGS_config_enable_backup) {
     backupConfig(config);
+  }
+
+  // An applied config may change config_refresh through its options;
+  // propagate the new interval to the refresh runner. This covers the
+  // periodic refresh and asynchronous plugin updates alike.
+  if (getRefresh() != FLAGS_config_refresh) {
+    VLOG(1) << "Config refresh interval updated by config";
+    setRefresh(FLAGS_config_refresh);
   }
 
   return Status::success();
@@ -1359,6 +1437,14 @@ void ConfigRefreshRunner::start() {
     // interruption request.
     if (interrupted()) {
       return;
+    }
+
+    // Guard against a zero interval, e.g. an accelerated refresh of 0,
+    // instead of spinning on a zero pause. The options parser ignores
+    // config-supplied values of 0, so this is not a way to disable polling.
+    if (refresh_sec_ == 0) {
+      pause(std::chrono::seconds(1));
+      continue;
     }
 
     VLOG(1) << "Refreshing configuration state";
